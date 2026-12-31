@@ -18,6 +18,10 @@
         border: none;
         display: block;
     }
+    #player-container {
+        width: 100%;
+        height: 100%;
+    }
 </style>
 </head>
 <body>
@@ -26,14 +30,17 @@
      whatever is passed in the page's own URL:
      - embed.html?v=VIDEO_ID
        Plays one specific video directly.
+     - embed.html?v=VIDEO_ID&app=1
+       "App mode" used by the Play All screen: plays the video inline
+       with YouTube's IFrame Player API so the page can tell the app
+       when the video ends (or fails), and lets the app switch to the
+       next video WITHOUT reloading the page (see beStillPlay below).
      - embed.html?list=PLAYLIST_ID
        Plays whatever is first in that playlist's current sort order.
      - embed.html?filterList=PLAYLIST_ID&titleContains=TEXT&apiKey=KEY
        Fetches the playlist's videos via the YouTube Data API, finds
        the most recent one whose title contains TEXT (case-insensitive),
-       and plays that specific video. Used for Daily Mass, where the
-       source channel/playlist has other content mixed in and we only
-       want videos actually titled as a Mass.
+       and plays that specific video. Used for Daily Mass.
      This means you only ever host this ONE file — every screen in the
      app just points here with different parameters. -->
 <div id="player-container"></div>
@@ -44,9 +51,29 @@
         return params.get(name);
     }
 
-    function showIframe(videoID) {
+    // SAFETY: this page is public and reads its instructions from the
+    // address, so anyone could type anything into it. A real YouTube
+    // video ID is exactly 11 letters/numbers/dashes/underscores, and a
+    // playlist ID is the same characters at any length. Anything else
+    // is ignored.
+    function isValidVideoID(id) {
+        return typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
+    }
+    function isValidPlaylistID(id) {
+        return typeof id === 'string' && /^[A-Za-z0-9_-]+$/.test(id);
+    }
+
+    function showIframe(videoID, loop) {
         const iframe = document.createElement('iframe');
-        iframe.src = "https://www.youtube-nocookie.com/embed/" + videoID;
+        // YouTube's loop trick: loop=1 alone does nothing for a single
+        // video — it only works if you also pass a playlist parameter
+        // pointing at that SAME video ID, which is what makes it repeat
+        // instead of just stopping.
+        let src = "https://www.youtube-nocookie.com/embed/" + videoID;
+        if (loop) {
+            src += "?loop=1&playlist=" + videoID;
+        }
+        iframe.src = src;
         iframe.setAttribute('frameborder', '0');
         iframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
         iframe.setAttribute('allowfullscreen', '');
@@ -62,14 +89,98 @@
         document.getElementById('player-container').appendChild(iframe);
     }
 
-    const videoID = getParam('v');
-    const playlistID = getParam('list');
-    const filterListID = getParam('filterList');
+    // ---------- App mode (Play All) ----------
+
+    // Sends a small message to the Be Still app. This only does
+    // anything inside the app's web view (which has a "beStill"
+    // message handler); in a normal browser it quietly does nothing.
+    function notifyApp(eventName, extra) {
+        try {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.beStill) {
+                window.webkit.messageHandlers.beStill.postMessage(Object.assign({ event: eventName }, extra || {}));
+            }
+        } catch (e) { /* never let a messaging problem break playback */ }
+    }
+
+    let apiPlayer = null;      // the YouTube player object, once created
+    let apiReady = false;      // true once the player can accept commands
+    let nextVideoID = null;    // video to play (first one, or one requested early)
+
+    function showApiPlayer(firstVideoID) {
+        nextVideoID = firstVideoID;
+
+        const holder = document.createElement('div');
+        holder.id = 'api-player';
+        document.getElementById('player-container').appendChild(holder);
+
+        // YouTube's script calls this function by name when it has loaded.
+        window.onYouTubeIframeAPIReady = function () {
+            apiPlayer = new YT.Player('api-player', {
+                host: 'https://www.youtube-nocookie.com',
+                width: '100%',
+                height: '100%',
+                videoId: nextVideoID,
+                playerVars: {
+                    autoplay: 1,      // start right away
+                    playsinline: 1,   // play inside the box, not fullscreen
+                    fs: 0,            // hide YouTube's fullscreen button
+                    rel: 0,           // fewer unrelated suggestions at the end
+                    origin: window.location.origin
+                },
+                events: {
+                    onReady: function () {
+                        apiReady = true;
+                        notifyApp('ready');
+                    },
+                    onStateChange: function (e) {
+                        // YouTube state codes: 0 = ended, 1 = playing
+                        if (e.data === 0) { notifyApp('ended'); }
+                        else if (e.data === 1) { notifyApp('playing'); }
+                    },
+                    onError: function (e) {
+                        // e.data: 2 bad ID, 5 player problem, 100 not found,
+                        // 101/150 the owner doesn't allow embedding
+                        notifyApp('error', { code: e.data });
+                    }
+                }
+            });
+        };
+
+        const tag = document.createElement('script');
+        tag.src = 'https://www.youtube.com/iframe_api';
+        document.head.appendChild(tag);
+    }
+
+    // The app calls this (via evaluateJavaScript) to switch videos
+    // without reloading the page.
+    function beStillPlay(id) {
+        if (!isValidVideoID(id)) { return; }
+        if (apiPlayer && apiReady) {
+            apiPlayer.loadVideoById(id);
+        } else {
+            nextVideoID = id;
+        }
+    }
+
+    // ---------- Decide what to show ----------
+
+    const videoIDParam = getParam('v');
+    const videoID = isValidVideoID(videoIDParam) ? videoIDParam : null;
+    const playlistParam = getParam('list');
+    const playlistID = isValidPlaylistID(playlistParam) ? playlistParam : null;
+    const filterListParam = getParam('filterList');
+    const filterListID = isValidPlaylistID(filterListParam) ? filterListParam : null;
     const titleContains = getParam('titleContains');
     const apiKey = getParam('apiKey');
+    const loop = getParam('loop') === '1';
+    const appMode = getParam('app') === '1';
 
     if (videoID) {
-        showIframe(videoID);
+        if (appMode) {
+            showApiPlayer(videoID);
+        } else {
+            showIframe(videoID, loop);
+        }
     } else if (playlistID) {
         showPlaylistIframe(playlistID);
     } else if (filterListID && titleContains && apiKey) {
@@ -81,8 +192,8 @@
         // a channel posting Mass regularly, it should always be near
         // the top.
         const apiUrl = "https://www.googleapis.com/youtube/v3/playlistItems"
-            + "?part=snippet&maxResults=25&playlistId=" + filterListID
-            + "&key=" + apiKey;
+            + "?part=snippet&maxResults=25&playlistId=" + encodeURIComponent(filterListID)
+            + "&key=" + encodeURIComponent(apiKey);
 
         fetch(apiUrl)
             .then(response => response.json())
@@ -91,8 +202,8 @@
                 const match = items.find(item =>
                     item.snippet.title.toLowerCase().includes(titleContains.toLowerCase())
                 );
-                if (match) {
-                    showIframe(match.snippet.resourceId.videoId);
+                if (match && isValidVideoID(match.snippet.resourceId.videoId)) {
+                    showIframe(match.snippet.resourceId.videoId, loop);
                 } else {
                     document.body.innerText = "No matching video found.";
                 }
